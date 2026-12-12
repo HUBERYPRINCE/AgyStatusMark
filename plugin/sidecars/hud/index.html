@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Status Mark HUD</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <div class="hero-badge">
+        <span class="ring-icon"></span>
+        <div>
+          <h1>Status Mark HUD</h1>
+          <p>左上角原生透明悬浮层已由官方 Sidecar 托管运行</p>
+        </div>
+      </div>
+      <button id="demo-btn" class="btn-primary" type="button">播放左上角动效预览</button>
+    </header>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>活跃与近期顶层主对话</h2>
+        <span id="running-count" class="pill">0 运行中</span>
+      </div>
+      <div id="conv-list" class="conv-list"></div>
+    </section>
+
+    <footer class="tips">
+      <p>提示：在小圆圈上 <strong>左键点击</strong> 可直接跳转到该对话，<strong>右键点击</strong> 可微调左上角偏移位置或一键清除已完成绿钩。</p>
+    </footer>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

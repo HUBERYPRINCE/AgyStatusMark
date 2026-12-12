@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Status Mark HUD",
+  "description": "左上角原生 Status-Mark 会话进度圆环悬浮指示器（零客户端注入，基于官方 ConversationService 供数）。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Status Mark",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Status Mark"
+      }
+    ]
+  }
+}

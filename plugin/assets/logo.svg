@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <!-- 10% safe margin baked in; high-contrast on both light & dark themes -->
+  <circle cx="64" cy="64" r="44" stroke="#6EA2FF" stroke-opacity="0.28" stroke-width="9" stroke-linecap="round" stroke-dasharray="14 20" />
+  <path d="M 64 20 A 44 44 0 1 1 23.5 81.2" stroke="#3B82F6" stroke-width="9.5" stroke-linecap="round" />
+  <circle cx="96" cy="92" r="20" fill="#10B981" />
+  <path d="M 87.5 92.2 L 93.4 98 L 105 86.2" stroke="#FFFFFF" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

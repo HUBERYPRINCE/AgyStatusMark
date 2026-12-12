@@ -1,0 +1,4 @@
+.DS_Store
+AgyStatusMarkHUD.app/
+plugin/sidecars/hud/bin/
+*.log

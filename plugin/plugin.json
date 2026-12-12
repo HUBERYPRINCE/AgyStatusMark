@@ -1,0 +1,15 @@
+{
+  "name": "agy-status-mark",
+  "displayName": "Status Mark HUD",
+  "version": "1.0.0",
+  "description": "窗口左上角 React Bits Status-Mark 动态圆环指示器：通过官方 ConversationService 实时追踪跨项目运行中主对话，完成打钩停留、悬停查看项目与耗时、点击一键切换会话。",
+  "author": {
+    "name": "Hubery"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "触发左上角 Status-Mark 三圆环动态打钩预览效果",
+    "查看当前所有跨项目正在运行的顶层对话状态",
+    "打开 Status Mark 辅助控制面板"
+  ]
+}
