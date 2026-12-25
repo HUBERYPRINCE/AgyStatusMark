@@ -14,9 +14,11 @@ const STATIC_FILES = {
   '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
 };
 
+const FOCUS_TTL_MS = 4000;
 let latestConversations = [];
 let activeConversationId = '';
 let pendingFocusConvId = null;
+let pendingFocusAtMs = 0;
 let pendingFocusSeq = 0;
 let hudChild = null;
 let shuttingDown = false;
@@ -146,6 +148,10 @@ async function pollOfficialConversationService() {
 }
 
 function buildBridgePayload() {
+  if (pendingFocusConvId && Date.now() - pendingFocusAtMs > FOCUS_TTL_MS) {
+    pendingFocusConvId = null;
+    pendingFocusAtMs = 0;
+  }
   return {
     generatedAtMs: Date.now(),
     activeConversationId: activeConversationId || null,
@@ -236,8 +242,8 @@ async function startLocalBridgeServer() {
       const convId = String(url.searchParams.get('conversationId') || '').trim();
       if (convId) {
         pendingFocusConvId = convId;
+        pendingFocusAtMs = Date.now();
         pendingFocusSeq += 1;
-        activeConversationId = convId;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, seq: pendingFocusSeq }));

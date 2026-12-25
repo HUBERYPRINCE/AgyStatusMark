@@ -26,10 +26,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
   // State machine store: conversationId -> TrackedCircleItem
   private var trackedMap: [String: TrackedCircleItem] = [:]
   private var trackedOrder: [String] = []
-  private var dismissedCompletedTimestamps: [String: Double] = [:] // convId -> updateTimeMs when dismissed
   private var hasPrimedInitialSnapshot: Bool = false
   private var lastKnownActiveConvId: String? = nil
   private var lastKnownWindowTitle: String = ""
+  private var lastWindowTitleProbe: CFTimeInterval = 0
   private var isDemoRunning: Bool = false
 
   private var userOffsetX: CGFloat {
@@ -84,6 +84,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
     configureFromCLI()
     ensureSingleInstanceLock()
     ensureStripPanel()
+
+    HUDLogger.log("app.launch pid=\(ProcessInfo.processInfo.processIdentifier) trusted=\(AXIsProcessTrusted()) bridgePort=\(bridgePort ?? -1)")
 
     windowTracker.onWindowGeometryChanged = { [weak self] in
       self?.syncPanelPosition()
@@ -152,7 +154,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
        let oldPID = pid_t(oldStr),
        oldPID > 1,
        oldPID != myPID {
-      // Terminate previous HUD binary gracefully so no two HUD strips ever stack
       if kill(oldPID, 0) == 0 {
         kill(oldPID, SIGTERM)
       }
@@ -164,7 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
 
   private func ensureStripPanel() {
     guard stripPanel == nil else { return }
-    let view = StatusMarkStripView(frame: NSRect(x: 0, y: 0, width: StatusMarkStripView.stripWidth, height: 36))
+    let view = StatusMarkStripView(frame: NSRect(x: 0, y: 0, width: StatusMarkStripView.stripWidth, height: 40))
     view.delegate = self
 
     let p = NSPanel(
@@ -212,12 +213,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
       return
     }
 
+    // Keep live active conversation title accurate even when the Aux Pane isn't open
+    let nowMedia = CACurrentMediaTime()
     if !resolved.info.windowTitle.isEmpty {
       lastKnownWindowTitle = resolved.info.windowTitle
+    } else if nowMedia - lastWindowTitleProbe > 1.0 {
+      lastWindowTitleProbe = nowMedia
+      if let axTitle = ConversationSwitcher.detectActiveConversationTitle(pid: resolved.info.pid) {
+        lastKnownWindowTitle = axTitle
+      }
     }
 
     let targetFrame = NSRect(origin: resolved.anchorPointAppKit, size: size)
-    view.frame = NSRect(origin: .zero, size: size)
+    if view.frame.size != size {
+      view.frame = NSRect(origin: .zero, size: size)
+    }
     view.updateItems(items)
 
     if panel.frame != targetFrame {
@@ -241,8 +251,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
   private func setRenderTimerRunning(_ running: Bool) {
     if running {
       guard renderTimer == nil else { return }
-      // 30fps smooth CoreGraphics redraw only when circles are actually on screen
-      let t = Timer.scheduledTimer(withTimeInterval: 1.0 / 32.0, repeats: true) { [weak self] _ in
+      // Silky 60fps Google 7-color ring animation ONLY while circles are visible (0% CPU when hidden)
+      let t = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
         Task { @MainActor in
           self?.tickAnimationFrame()
         }
@@ -276,7 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
       if let token = bridgeToken, !token.isEmpty {
         req.setValue(token, forHTTPHeaderField: "X-Bridge-Token")
       }
-      URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+      URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
         if let data = data,
            let http = resp as? HTTPURLResponse,
            http.statusCode == 200,
@@ -313,9 +323,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
       let isCurrent = isConversationCurrentlyViewed(dto: dto)
 
       if dto.runState == "RUN_STATE_RUNNING" {
-        // Clear any prior dismissal once a conversation starts a new run
-        dismissedCompletedTimestamps.removeValue(forKey: dto.id)
-
         if var existing = trackedMap[dto.id] {
           existing.title = dto.title
           existing.projectName = dto.projectName
@@ -329,7 +336,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
           }
           trackedMap[dto.id] = existing
         } else {
-          // Estimate start time: if first load, use recent updateTime or now
           let item = TrackedCircleItem(
             id: dto.id,
             title: dto.title,
@@ -355,7 +361,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
       } else {
         // RUN_STATE_IDLE
         if isFirstLoad {
-          // On cold startup, don't show old historical idle conversations as newly completed checkmarks
           continue
         }
         if var existing = trackedMap[dto.id] {
@@ -371,7 +376,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
       }
     }
 
-    // Any previously running item missing from snapshot -> mark completed
     for id in trackedOrder where !seenIds.contains(id) {
       if var item = trackedMap[id], !item.isDemo, item.phase == .running {
         item.phase = .completed
@@ -390,17 +394,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
       return true
     }
     if !lastKnownWindowTitle.isEmpty && !dto.title.isEmpty {
-      if lastKnownWindowTitle.localizedCaseInsensitiveContains(dto.title) {
+      let shortTitle = String(dto.title.prefix(12))
+      if lastKnownWindowTitle.localizedCaseInsensitiveContains(dto.title) ||
+         (shortTitle.count >= 6 && lastKnownWindowTitle.localizedCaseInsensitiveContains(shortTitle)) {
         return true
       }
     }
     return false
   }
 
-  /// Enforces Smart Retention (智能停留):
-  /// - Currently viewed conversation in `.completed` -> holds emerald ✓ for 2.5s, then shrinks & disappears.
-  /// - Background conversation in `.completed` -> holds emerald ✓ up to 60s (or until user clicks to switch / clears).
-  /// - `.cancelled` -> holds amber — for 2.0s, then shrinks & disappears.
   private func pruneFinishedRemovalsAndExpirations(now: Date) {
     var changed = false
     var idsToRemove: [String] = []
@@ -409,7 +411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
       guard var item = trackedMap[id] else { continue }
 
       if item.isRemoving {
-        if let remStart = item.removeStartedAt, now.timeIntervalSince(remStart) >= 0.23 {
+        if let remStart = item.removeStartedAt, now.timeIntervalSince(remStart) >= 0.25 {
           idsToRemove.append(id)
           changed = true
         }
@@ -454,7 +456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
     }
   }
 
-  // MARK: - Demo Preview Choreography (3 Parallel Circles -> Checkmark -> Vanish)
+  // MARK: - Demo Preview Choreography (3 Parallel Google Rainbow Circles -> Checkmark -> Vanish)
 
   func playDemoSequence() {
     cancelDemoTimers()
@@ -488,17 +490,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
     }
     syncPanelPosition()
 
-    // Stagger completions so the user sees spinning arcs morphing into emerald ✓ and sliding out
-    scheduleDemoStep(after: 2.4) { [weak self] in
+    scheduleDemoStep(after: 3.2) { [weak self] in
       self?.completeDemoItem("demo-1", markCurrent: true)
     }
-    scheduleDemoStep(after: 4.0) { [weak self] in
+    scheduleDemoStep(after: 4.8) { [weak self] in
       self?.completeDemoItem("demo-2", markCurrent: true)
     }
-    scheduleDemoStep(after: 5.5) { [weak self] in
+    scheduleDemoStep(after: 6.2) { [weak self] in
       self?.completeDemoItem("demo-3", markCurrent: true)
     }
-    scheduleDemoStep(after: 8.6) { [weak self] in
+    scheduleDemoStep(after: 9.2) { [weak self] in
       guard let self = self else { return }
       self.isDemoRunning = false
       self.trackedMap = self.trackedMap.filter { !$0.value.isDemo }
@@ -536,19 +537,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
 
   func stripDidLeftClickItem(_ item: TrackedCircleItem) {
     tooltipController.hide()
+    let clickTime = Date()
+
+    // Instant tactile press ripple feedback on click
+    if var stored = trackedMap[item.id] {
+      stored.pressedAt = clickTime
+      trackedMap[item.id] = stored
+      stripView?.updateItems(orderedActiveItems())
+    }
+
     if !item.isDemo {
+      let targetId = item.id
       ConversationSwitcher.activateAndSwitch(
-        conversationId: item.id,
+        conversationId: targetId,
         title: item.title,
         projectName: item.projectName,
         bridgePort: bridgePort,
         bridgeToken: bridgeToken
-      )
-      lastKnownActiveConvId = item.id
-    }
-
-    // If this was a background completed checkmark waiting for inspection, dismiss smoothly upon click
-    if var stored = trackedMap[item.id] {
+      ) { [weak self] ok, reason in
+        Task { @MainActor in
+          guard let self = self else { return }
+          if ok {
+            self.lastKnownActiveConvId = targetId
+            if var stored = self.trackedMap[targetId] {
+              stored.isCurrentConversation = true
+              stored.switchFailedAt = nil
+              if stored.phase == .completed {
+                stored.isRemoving = true
+                stored.removeStartedAt = Date()
+              }
+              self.trackedMap[targetId] = stored
+              self.stripView?.updateItems(self.orderedActiveItems())
+            }
+          } else {
+            HUDLogger.log("ui.switch_failed id=\(targetId) reason=\(reason)")
+            if var stored = self.trackedMap[targetId] {
+              stored.switchFailedAt = Date()
+              self.trackedMap[targetId] = stored
+              self.stripView?.updateItems(self.orderedActiveItems())
+            }
+          }
+        }
+      }
+    } else if var stored = trackedMap[item.id] {
       stored.isCurrentConversation = true
       if stored.phase == .completed {
         stored.isRemoving = true
@@ -581,6 +612,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
     tooltipController.hide()
     let menu = NSMenu(title: "Status Mark 控制")
 
+    if !AXIsProcessTrusted() {
+      let axWarn = NSMenuItem(
+        title: "⚠️ 辅助功能未授权（点击打开系统设置）",
+        action: #selector(handleOpenAccessibilitySettings),
+        keyEquivalent: ""
+      )
+      axWarn.target = self
+      menu.addItem(axWarn)
+      menu.addItem(.separator())
+    }
+
     let activeItems = orderedActiveItems()
     if !activeItems.isEmpty {
       let header = NSMenuItem(title: "当前追踪任务 (\(activeItems.count))", action: nil, keyEquivalent: "")
@@ -605,11 +647,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
     clearItem.target = self
     menu.addItem(clearItem)
 
-    let demoItem = NSMenuItem(title: "播放 Status-Mark 动效预览", action: #selector(handlePlayDemo), keyEquivalent: "")
+    let demoItem = NSMenuItem(title: "播放七彩 Status-Mark 动效预览", action: #selector(handlePlayDemo), keyEquivalent: "")
     demoItem.target = self
     menu.addItem(demoItem)
 
-    // Position Fine-Tuning Submenu
     let posSubmenu = NSMenu(title: "位置微调")
     let offsetInfo = NSMenuItem(
       title: "当前偏移: X \(Int(userOffsetX))pt, Y \(Int(userOffsetY))pt",
@@ -621,10 +662,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
     posSubmenu.addItem(.separator())
 
     let nudges: [(String, Selector)] = [
-      ("← 向左移 8pt", #selector(nudgeLeft)),
-      ("→ 向右移 8pt", #selector(nudgeRight)),
-      ("↑ 向上移 2pt", #selector(nudgeUp)),
-      ("↓ 向下移 2pt", #selector(nudgeDown)),
+      ("← 向左移 4pt", #selector(nudgeLeft)),
+      ("→ 向右移 4pt", #selector(nudgeRight)),
+      ("↑ 向上移 6pt", #selector(nudgeUp)),
+      ("↓ 向下移 6pt", #selector(nudgeDown)),
       ("重置默认位置", #selector(resetNudge)),
     ]
     for (label, sel) in nudges {
@@ -638,6 +679,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusMarkStripDelegat
     menu.addItem(posRoot)
 
     NSMenu.popUpContextMenu(menu, with: event, for: view)
+  }
+
+  @objc private func handleOpenAccessibilitySettings() {
+    ConversationSwitcher.openAccessibilitySettings()
   }
 
   @objc private func handleJumpMenuItem(_ sender: NSMenuItem) {

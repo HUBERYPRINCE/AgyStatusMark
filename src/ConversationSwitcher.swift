@@ -2,28 +2,49 @@ import ApplicationServices
 import Cocoa
 
 /// Switches Antigravity to the target conversation using documented, compliant paths:
-/// 1. Notifies the official Plugin Sidecar bridge (`/api/focus`) so if the Sidecar Aux Pane is mounted,
-///    `window.sidecar.ui.toggleConversation(convId)` switches instantaneously.
-/// 2. Brings the Antigravity macOS window to front and uses public macOS Accessibility (`AXUIElement`)
-///    with sidebar-region DFS pruning (reaching Electron's depth ~26 `AXLink` rows in <20ms) to
-///    scroll into view and press the matching conversation row.
+/// 1. Notifies the official Plugin Sidecar bridge (`/api/focus`) with TTL protection.
+/// 2. Brings the Antigravity macOS window to front and uses public macOS Accessibility (`AXUIElement`):
+///    - Primary: Exact `conversationId` match against `AXURL` (`.../c/<uuid>`) inside `AXGroup(desc: "Sidebar")`,
+///      handling both scrolled-above (`relY < 0`) and scrolled-below (`height == 0`) virtualized links.
+///    - Auto-expands collapsed sidebar via `AXButton(desc: "Toggle Sidebar")`.
+///    - Wait-and-verify choreography: scrolls hidden/0px links into view, waits for Chromium layout flush,
+///      executes `AXPress`, verifies `AXWindow` title updated, and retries once if unchanged.
+///    - Fallback: If the target conversation is outside the rendered sidebar slice, safely opens
+///      `AXButton(desc: "Search Conversations")`, verifies the search input role before typing, and selects the hit.
 @MainActor
 enum ConversationSwitcher {
+  private static var lastSwitchTime: CFTimeInterval = 0
+  private static var lastSwitchConvId: String = ""
+  private static var activeSwitchGeneration: UInt64 = 0
+
   static func activateAndSwitch(
     conversationId: String,
     title: String,
     projectName: String,
     bridgePort: Int?,
-    bridgeToken: String?
+    bridgeToken: String?,
+    onResult: ((Bool, String) -> Void)? = nil
   ) {
-    // 1. Official Sidecar bridge notification
+    let now = CACurrentMediaTime()
+    // Debounce accidental double-fire on the same conversation within 250ms
+    if conversationId == lastSwitchConvId && (now - lastSwitchTime) < 0.25 {
+      return
+    }
+    lastSwitchTime = now
+    lastSwitchConvId = conversationId
+    activeSwitchGeneration &+= 1
+    let myGen = activeSwitchGeneration
+
+    HUDLogger.log("switch.start id=\(conversationId) title=[\(title)] proj=[\(projectName)]")
+
+    // 1. Official Sidecar bridge event (with server-side TTL so stale clicks never hijack later)
     if let port = bridgePort, port > 0 {
       var comps = URLComponents(string: "http://127.0.0.1:\(port)/api/focus")
       comps?.queryItems = [URLQueryItem(name: "conversationId", value: conversationId)]
       if let url = comps?.url {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 1.2
+        req.timeoutInterval = 1.0
         if let token = bridgeToken, !token.isEmpty {
           req.setValue(token, forHTTPHeaderField: "X-Bridge-Token")
         }
@@ -35,13 +56,19 @@ enum ConversationSwitcher {
     let apps = NSWorkspace.shared.runningApplications.filter {
       $0.bundleIdentifier == WindowTracker.targetBundleID && !$0.isTerminated
     }
-    guard let app = apps.first else { return }
+    guard let app = apps.first else {
+      HUDLogger.log("switch.fail reason=antigravity_not_running")
+      onResult?(false, "antigravity_not_running")
+      return
+    }
     app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
 
     // 3. Public macOS Accessibility tree navigation
     guard AXIsProcessTrusted() else {
+      HUDLogger.log("switch.fail reason=accessibility_not_trusted")
       let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
       _ = AXIsProcessTrustedWithOptions(opts)
+      onResult?(false, "accessibility_not_trusted")
       return
     }
 
@@ -50,15 +77,29 @@ enum ConversationSwitcher {
     _ = AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     _ = AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
 
-    if trySelectConversationInAX(appElem: appElem, title: title, projectName: projectName) {
-      return
-    }
-    // Fast retry in case Electron lazily hydrated its AXWebArea tree
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-      _ = trySelectConversationInAX(appElem: appElem, title: title, projectName: projectName)
+    let initialWindowTitle = detectActiveConversationTitle(pid: pid) ?? ""
+
+    attemptDirectSidebarSwitch(
+      appElem: appElem,
+      pid: pid,
+      conversationId: conversationId,
+      title: title,
+      initialWindowTitle: initialWindowTitle,
+      gen: myGen,
+      allowExpandSidebar: true,
+      allowSearchFallback: true,
+      onResult: onResult
+    )
+  }
+
+  /// Opens macOS System Settings straight to Privacy & Security -> Accessibility.
+  static func openAccessibilitySettings() {
+    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+      NSWorkspace.shared.open(url)
     }
   }
 
+  /// Reads the currently active conversation title from Antigravity's main/focused window title.
   static func detectActiveConversationTitle(pid: pid_t) -> String? {
     guard AXIsProcessTrusted() else { return nil }
     let appElem = AXUIElementCreateApplication(pid)
@@ -69,9 +110,7 @@ enum ConversationSwitcher {
       return nil
     }
     let winElem = winObj as! AXUIElement
-    var titleRef: CFTypeRef?
-    if AXUIElementCopyAttributeValue(winElem, kAXTitleAttribute as CFString, &titleRef) == .success,
-       let winTitle = titleRef as? String,
+    if let winTitle = axString(winElem, kAXTitleAttribute as CFString),
        !winTitle.isEmpty,
        winTitle != "Antigravity" {
       return winTitle
@@ -79,128 +118,278 @@ enum ConversationSwitcher {
     return nil
   }
 
-  @discardableResult
-  private static func trySelectConversationInAX(
+  // MARK: - Core Switch State Machine
+
+  private static func attemptDirectSidebarSwitch(
     appElem: AXUIElement,
+    pid: pid_t,
+    conversationId: String,
     title: String,
-    projectName: String
-  ) -> Bool {
-    let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanTitle.isEmpty else { return false }
+    initialWindowTitle: String,
+    gen: UInt64,
+    allowExpandSidebar: Bool,
+    allowSearchFallback: Bool,
+    onResult: ((Bool, String) -> Void)?
+  ) {
+    guard gen == activeSwitchGeneration else { return }
 
     var windowsRef: CFTypeRef?
     guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &windowsRef) == .success,
           let windows = windowsRef as? [AXUIElement],
           !windows.isEmpty else {
-      return false
-    }
-
-    // 1. Direct sidebar AXLink / item search across open Antigravity windows
-    for win in windows {
-      guard let winFrame = axFrame(of: win) else { continue }
-      if let hit = findSidebarElementDFS(in: win, winOrigin: winFrame.origin, matching: cleanTitle, preferLink: true) ??
-                   findSidebarElementDFS(in: win, winOrigin: winFrame.origin, matching: cleanTitle, preferLink: false) {
-        _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-        return scrollAndPress(on: hit)
-      }
-    }
-
-    // 2. If sidebar is collapsed (no "New Conversation" in left 360pt), expand sidebar first
-    if let firstWin = windows.first, let winFrame = axFrame(of: firstWin) {
-      let hasSidebarOpen = findSidebarElementDFS(
-        in: firstWin,
-        winOrigin: winFrame.origin,
-        matching: "New Conversation",
-        preferLink: false
-      ) != nil
-
-      if !hasSidebarOpen {
-        if let sidebarToggle = findTopLeftSidebarButton(in: firstWin, winOrigin: winFrame.origin) {
-          _ = scrollAndPress(on: sidebarToggle)
-          DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
-            expandProjectAndClickConversation(in: firstWin, winOrigin: winFrame.origin, title: cleanTitle, projectName: projectName)
-          }
-          return true
+      HUDLogger.log("switch.retry reason=no_ax_windows")
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+        guard gen == activeSwitchGeneration else { return }
+        var retryWinsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &retryWinsRef) == .success,
+              let retryWins = retryWinsRef as? [AXUIElement],
+              !retryWins.isEmpty else {
+          HUDLogger.log("switch.fail reason=no_ax_windows_after_retry")
+          onResult?(false, "no_ax_windows")
+          return
         }
-      } else {
-        expandProjectAndClickConversation(in: firstWin, winOrigin: winFrame.origin, title: cleanTitle, projectName: projectName)
-        return true
+        attemptDirectSidebarSwitch(
+          appElem: appElem,
+          pid: pid,
+          conversationId: conversationId,
+          title: title,
+          initialWindowTitle: initialWindowTitle,
+          gen: gen,
+          allowExpandSidebar: allowExpandSidebar,
+          allowSearchFallback: allowSearchFallback,
+          onResult: onResult
+        )
       }
-    }
-
-    return false
-  }
-
-  private static func expandProjectAndClickConversation(
-    in win: AXUIElement,
-    winOrigin: CGPoint,
-    title: String,
-    projectName: String
-  ) {
-    if let direct = findSidebarElementDFS(in: win, winOrigin: winOrigin, matching: title, preferLink: true) ??
-                    findSidebarElementDFS(in: win, winOrigin: winOrigin, matching: title, preferLink: false) {
-      _ = scrollAndPress(on: direct)
       return
     }
-    let cleanProj = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !cleanProj.isEmpty,
-       let projElem = findSidebarElementDFS(in: win, winOrigin: winOrigin, matching: cleanProj, preferLink: false) {
-      _ = scrollAndPress(on: projElem)
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-        if let target = findSidebarElementDFS(in: win, winOrigin: winOrigin, matching: title, preferLink: true) ??
-                        findSidebarElementDFS(in: win, winOrigin: winOrigin, matching: title, preferLink: false) {
-          _ = scrollAndPress(on: target)
+
+    var sawAnySidebar = false
+    var firstWin: AXUIElement? = nil
+
+    for win in windows {
+      if firstWin == nil { firstWin = win }
+      guard let winFrame = axFrame(of: win) else { continue }
+      guard let sidebar = findSidebarGroup(in: win, winOrigin: winFrame.origin) else { continue }
+      sawAnySidebar = true
+
+      if let match = findConversationLink(in: sidebar, conversationId: conversationId, title: title) {
+        HUDLogger.log("switch.hit method=\(match.matchKind) url=[\(match.url)]")
+        _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        pressLinkWithScrollAndVerify(
+          link: match.element,
+          win: win,
+          winFrame: winFrame,
+          pid: pid,
+          sidebar: sidebar,
+          conversationId: conversationId,
+          title: title,
+          initialWindowTitle: initialWindowTitle,
+          gen: gen,
+          allowRetry: true,
+          onResult: onResult
+        )
+        return
+      }
+    }
+
+    // Sidebar was collapsed — expand it via exact "Toggle Sidebar" button and re-search
+    if !sawAnySidebar && allowExpandSidebar, let win = firstWin, let winFrame = axFrame(of: win) {
+      if let toggleBtn = findTitlebarButton(in: win, winOrigin: winFrame.origin, matchingDesc: "Toggle Sidebar") {
+        HUDLogger.log("switch.expand_sidebar")
+        _ = AXUIElementPerformAction(toggleBtn, kAXPressAction as CFString)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+          attemptDirectSidebarSwitch(
+            appElem: appElem,
+            pid: pid,
+            conversationId: conversationId,
+            title: title,
+            initialWindowTitle: initialWindowTitle,
+            gen: gen,
+            allowExpandSidebar: false,
+            allowSearchFallback: allowSearchFallback,
+            onResult: onResult
+          )
+        }
+        return
+      }
+    }
+
+    // Sidebar is open, but target conversation isn't in the rendered sidebar slice -> try Search Conversations modal
+    if allowSearchFallback, let win = firstWin, let winFrame = axFrame(of: win) {
+      HUDLogger.log("switch.sidebar_miss id=\(conversationId) trying_search_modal")
+      trySearchConversationsFallback(
+        win: win,
+        winFrame: winFrame,
+        pid: pid,
+        conversationId: conversationId,
+        title: title,
+        gen: gen,
+        onResult: onResult
+      )
+      return
+    }
+
+    HUDLogger.log("switch.fail reason=not_found id=\(conversationId)")
+    onResult?(false, "not_found")
+  }
+
+  private static func pressLinkWithScrollAndVerify(
+    link: AXUIElement,
+    win: AXUIElement,
+    winFrame: CGRect,
+    pid: pid_t,
+    sidebar: AXUIElement,
+    conversationId: String,
+    title: String,
+    initialWindowTitle: String,
+    gen: UInt64,
+    allowRetry: Bool,
+    onResult: ((Bool, String) -> Void)?
+  ) {
+    let linkFrame = axFrame(of: link)
+    let isOffscreenOrCollapsed: Bool
+    if let lf = linkFrame {
+      isOffscreenOrCollapsed = lf.height < 4 || lf.minY < winFrame.minY + 34 || lf.maxY > winFrame.maxY - 10
+    } else {
+      isOffscreenOrCollapsed = true
+    }
+
+    let executePress: () -> Void = {
+      guard gen == activeSwitchGeneration else { return }
+      let err = AXUIElementPerformAction(link, kAXPressAction as CFString)
+      if err != .success {
+        if let p = axParent(of: link) {
+          _ = AXUIElementPerformAction(p, kAXPressAction as CFString)
+        }
+      }
+      HUDLogger.log("switch.press err=\(err.rawValue) offscreen=\(isOffscreenOrCollapsed)")
+
+      // Verify after short layout settle; if window title didn't update (and target isn't already active), retry once
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
+        guard gen == activeSwitchGeneration else { return }
+        let afterTitle = detectActiveConversationTitle(pid: pid) ?? ""
+        let targetAlreadyMatchesTitle = !title.isEmpty && afterTitle.localizedCaseInsensitiveContains(String(title.prefix(12)))
+        let windowChanged = !afterTitle.isEmpty && afterTitle != initialWindowTitle
+
+        if windowChanged || targetAlreadyMatchesTitle || !allowRetry {
+          HUDLogger.log("switch.done changed=\(windowChanged) matched=\(targetAlreadyMatchesTitle) after=[\(afterTitle)]")
+          onResult?(true, windowChanged ? "switched" : "pressed")
+          return
+        }
+
+        // Retry once by re-finding fresh AXLink reference (Chromium may have replaced node during scroll)
+        HUDLogger.log("switch.verify_retry id=\(conversationId)")
+        if let freshWinFrame = axFrame(of: win),
+           let freshSidebar = findSidebarGroup(in: win, winOrigin: freshWinFrame.origin),
+           let freshMatch = findConversationLink(in: freshSidebar, conversationId: conversationId, title: title) {
+          _ = AXUIElementPerformAction(freshMatch.element, "AXScrollToVisible" as CFString)
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            guard gen == activeSwitchGeneration else { return }
+            let retryErr = AXUIElementPerformAction(freshMatch.element, kAXPressAction as CFString)
+            HUDLogger.log("switch.retry_press err=\(retryErr.rawValue)")
+            onResult?(retryErr == .success, retryErr == .success ? "retried" : "retry_failed")
+          }
+        } else {
+          trySearchConversationsFallback(
+            win: win,
+            winFrame: winFrame,
+            pid: pid,
+            conversationId: conversationId,
+            title: title,
+            gen: gen,
+            onResult: onResult
+          )
+        }
+      }
+    }
+
+    if isOffscreenOrCollapsed {
+      // CRITICAL FIX: Wait for Chromium layout flush after AXScrollToVisible before firing AXPress
+      // on height==0 / scrolled-out virtualized links!
+      _ = AXUIElementPerformAction(link, "AXScrollToVisible" as CFString)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.085) {
+        Task { @MainActor in
+          executePress()
+        }
+      }
+    } else {
+      executePress()
+    }
+  }
+
+  // MARK: - Search Conversations Modal Fallback (Only When Target Missing From Sidebar)
+
+  private static func trySearchConversationsFallback(
+    win: AXUIElement,
+    winFrame: CGRect,
+    pid: pid_t,
+    conversationId: String,
+    title: String,
+    gen: UInt64,
+    onResult: ((Bool, String) -> Void)?
+  ) {
+    guard gen == activeSwitchGeneration else { return }
+    let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanTitle.isEmpty,
+          let searchBtn = findTitlebarButton(in: win, winOrigin: winFrame.origin, matchingDesc: "Search Conversations") else {
+      HUDLogger.log("switch.search_unavailable id=\(conversationId)")
+      onResult?(false, "search_unavailable")
+      return
+    }
+
+    _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+    let pressErr = AXUIElementPerformAction(searchBtn, kAXPressAction as CFString)
+    if pressErr != .success {
+      HUDLogger.log("switch.search_btn_failed err=\(pressErr.rawValue)")
+      onResult?(false, "search_btn_failed")
+      return
+    }
+
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+      guard gen == activeSwitchGeneration else { return }
+      // SAFETY FENCE: Only populate value if we verify a genuine Search AXTextField opened (never touch chat composer!)
+      guard let searchField = findSearchTextField(in: win) else {
+        HUDLogger.log("switch.search_field_not_found")
+        onResult?(false, "search_field_not_found")
+        return
+      }
+
+      let query = String(cleanTitle.prefix(24))
+      _ = AXUIElementSetAttributeValue(searchField, kAXValueAttribute as CFString, query as CFTypeRef)
+
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+        guard gen == activeSwitchGeneration else { return }
+        if let hit = findSearchModalMatch(in: win, conversationId: conversationId, title: cleanTitle) {
+          HUDLogger.log("switch.search_hit id=\(conversationId)")
+          _ = AXUIElementPerformAction(hit, kAXPressAction as CFString)
+          onResult?(true, "search_switched")
+        } else {
+          HUDLogger.log("switch.search_no_match id=\(conversationId) query=[\(query)]")
+          onResult?(false, "search_no_match")
         }
       }
     }
   }
 
-  /// Fast sidebar-pruned DFS that reaches Electron's depth ~26-30 `AXLink` conversation items in <20ms.
-  private static func findSidebarElementDFS(
-    in root: AXUIElement,
-    winOrigin: CGPoint,
-    matching needle: String,
-    preferLink: Bool
-  ) -> AXUIElement? {
-    var stack: [(AXUIElement, Int)] = [(root, 0)]
+  private static func findSearchTextField(in win: AXUIElement) -> AXUIElement? {
+    var stack: [(AXUIElement, Int)] = [(win, 0)]
     var visited = 0
-    let lowerNeedle = needle.lowercased()
-    let shortPrefix = String(lowerNeedle.prefix(18))
-
-    while !stack.isEmpty && visited < 4500 {
+    while !stack.isEmpty && visited < 2200 {
       let (elem, depth) = stack.removeLast()
       visited += 1
-      if depth > 38 { continue }
+      if depth > 35 { continue }
 
-      if let frame = axFrame(of: elem) {
-        // Prune main chat canvas & right auxiliary pane (sidebar lives within left 380pt)
-        if frame.minX > winOrigin.x + 380 { continue }
-
-        let relY = frame.minY - winOrigin.y
-        if relY > 32 {
-          let role = axRole(of: elem)
-          let isLink = (role == "AXLink") || (role == kAXButtonRole as String)
-          if !preferLink || isLink {
-            for label in candidateStrings(of: elem) {
-              let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-              if trimmed.isEmpty { continue }
-              let lower = trimmed.lowercased()
-              let matched =
-                lower == lowerNeedle ||
-                lower.contains(lowerNeedle) ||
-                lowerNeedle.contains(lower) && lower.count >= 10 ||
-                (shortPrefix.count >= 8 && lower.contains(shortPrefix))
-              if matched {
-                return isLink ? elem : clickableAncestorOrSelf(elem)
-              }
-            }
-          }
+      let role = axString(elem, kAXRoleAttribute as CFString) ?? ""
+      if role == kAXTextFieldRole as String {
+        let desc = (axString(elem, kAXDescriptionAttribute as CFString) ?? "").lowercased()
+        let placeholder = (axString(elem, "AXPlaceholderValue" as CFString) ?? "").lowercased()
+        let title = (axString(elem, kAXTitleAttribute as CFString) ?? "").lowercased()
+        if desc.contains("search") || placeholder.contains("search") || title.contains("search") {
+          return elem
         }
       }
 
-      var childrenRef: CFTypeRef?
-      if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-         let children = childrenRef as? [AXUIElement] {
+      if let children = axChildren(of: elem) {
         for c in children.reversed() {
           stack.append((c, depth + 1))
         }
@@ -209,100 +398,220 @@ enum ConversationSwitcher {
     return nil
   }
 
-  private static func findTopLeftSidebarButton(in win: AXUIElement, winOrigin: CGPoint) -> AXUIElement? {
+  private static func findSearchModalMatch(
+    in win: AXUIElement,
+    conversationId: String,
+    title: String
+  ) -> AXUIElement? {
+    let lowerId = conversationId.lowercased()
+    let lowerTitle = title.lowercased()
+    let shortPrefix = String(lowerTitle.prefix(16))
+
     var stack: [(AXUIElement, Int)] = [(win, 0)]
     var visited = 0
-    var best: (AXUIElement, CGFloat)? = nil
+    var titleFallback: AXUIElement? = nil
 
-    while !stack.isEmpty && visited < 600 {
+    while !stack.isEmpty && visited < 2600 {
       let (elem, depth) = stack.removeLast()
       visited += 1
-      if depth > 22 { continue }
+      if depth > 38 { continue }
 
-      if let frame = axFrame(of: elem) {
-        if frame.minY - winOrigin.y > 55 || frame.minX - winOrigin.x > 200 { continue }
-        if axRole(of: elem) == kAXButtonRole as String {
-          let relX = frame.midX - winOrigin.x
-          let relY = frame.midY - winOrigin.y
-          if relY >= 6 && relY <= 36 && relX >= 72 && relX <= 125 {
-            if best == nil || relX < best!.1 {
-              best = (elem, relX)
-            }
+      let role = axString(elem, kAXRoleAttribute as CFString) ?? ""
+      if role == "AXLink" || role == kAXButtonRole as String || role == "AXMenuItem" {
+        if let url = axURLString(of: elem),
+           let extracted = extractConversationId(from: url),
+           extracted.lowercased() == lowerId {
+          return elem
+        }
+        let desc = (axString(elem, kAXDescriptionAttribute as CFString) ?? "").lowercased()
+        let ttl = (axString(elem, kAXTitleAttribute as CFString) ?? "").lowercased()
+        if titleFallback == nil && (!desc.isEmpty || !ttl.isEmpty) {
+          let isConversationRow = (role == "AXLink") || desc.contains(lowerTitle) || ttl.contains(lowerTitle)
+          if isConversationRow &&
+              !desc.contains("archive") &&
+              !desc.contains("search conversations") &&
+              (desc.contains(lowerTitle) || ttl.contains(lowerTitle) ||
+               (shortPrefix.count >= 8 && (desc.contains(shortPrefix) || ttl.contains(shortPrefix)))) {
+            titleFallback = elem
           }
         }
       }
 
-      var childrenRef: CFTypeRef?
-      if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-         let children = childrenRef as? [AXUIElement] {
+      if let children = axChildren(of: elem) {
         for c in children.reversed() {
           stack.append((c, depth + 1))
         }
       }
     }
-    return best?.0
+    return titleFallback
   }
 
-  private static func clickableAncestorOrSelf(_ elem: AXUIElement) -> AXUIElement {
-    var curr: AXUIElement = elem
-    for _ in 0..<6 {
-      var actionsRef: CFArray?
-      if AXUIElementCopyActionNames(curr, &actionsRef) == .success,
-         let actions = actionsRef as? [String],
-         actions.contains(kAXPressAction as String) {
-        let role = axRole(of: curr)
-        if role != kAXStaticTextRole as String {
-          return curr
+  // MARK: - Scoped Sidebar Queries
+
+  private struct LinkMatch {
+    let element: AXUIElement
+    let url: String
+    let matchKind: String // "url_id" | "title_exact" | "title_prefix"
+  }
+
+  private static func findSidebarGroup(in win: AXUIElement, winOrigin: CGPoint) -> AXUIElement? {
+    var stack: [(AXUIElement, Int)] = [(win, 0)]
+    var visited = 0
+
+    while !stack.isEmpty && visited < 1200 {
+      let (elem, depth) = stack.removeLast()
+      visited += 1
+      if depth > 24 { continue }
+
+      if let frame = axFrame(of: elem), frame.minX > winOrigin.x + 420 {
+        continue
+      }
+
+      let role = axString(elem, kAXRoleAttribute as CFString) ?? ""
+      if role == kAXGroupRole as String {
+        let desc = axString(elem, kAXDescriptionAttribute as CFString) ?? ""
+        if desc == "Sidebar" {
+          return elem
         }
       }
-      var parentRef: CFTypeRef?
-      if AXUIElementCopyAttributeValue(curr, kAXParentAttribute as CFString, &parentRef) == .success,
-         let p = parentRef {
-        curr = (p as! AXUIElement)
-      } else {
-        break
+
+      if let children = axChildren(of: elem) {
+        for c in children.reversed() {
+          stack.append((c, depth + 1))
+        }
       }
     }
-    return elem
+    return nil
   }
 
-  private static func scrollAndPress(on elem: AXUIElement) -> Bool {
-    _ = AXUIElementPerformAction(elem, "AXScrollToVisible" as CFString)
-    if AXUIElementPerformAction(elem, kAXPressAction as CFString) == .success {
-      return true
+  /// Scans ALL `AXLink` nodes inside `Sidebar` regardless of vertical scroll position or 0px clipped height.
+  private static func findConversationLink(
+    in sidebar: AXUIElement,
+    conversationId: String,
+    title: String
+  ) -> LinkMatch? {
+    let targetId = conversationId.lowercased()
+    let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let prefix = String(cleanTitle.prefix(18))
+
+    var stack: [(AXUIElement, Int)] = [(sidebar, 0)]
+    var visited = 0
+    var exactTitleHit: LinkMatch? = nil
+    var prefixTitleHit: LinkMatch? = nil
+
+    while !stack.isEmpty && visited < 4000 {
+      let (elem, depth) = stack.removeLast()
+      visited += 1
+      if depth > 26 { continue }
+
+      let role = axString(elem, kAXRoleAttribute as CFString) ?? ""
+      if role == "AXLink" {
+        let urlStr = axURLString(of: elem) ?? ""
+        // 1. Primary: Exact conversationId match from kAXURLAttribute (`.../c/<uuid>`)
+        if let extractedId = extractConversationId(from: urlStr), extractedId.lowercased() == targetId {
+          return LinkMatch(element: elem, url: urlStr, matchKind: "url_id")
+        }
+
+        // 2. Fallback: Title match ONLY on genuine conversation links (`/c/...`), never nav links
+        if !cleanTitle.isEmpty && urlStr.contains("/c/") {
+          let desc = (axString(elem, kAXDescriptionAttribute as CFString) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          let ttl = (axString(elem, kAXTitleAttribute as CFString) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          let label = !desc.isEmpty ? desc : ttl
+          if !label.isEmpty {
+            if label == cleanTitle && exactTitleHit == nil {
+              exactTitleHit = LinkMatch(element: elem, url: urlStr, matchKind: "title_exact")
+            } else if prefixTitleHit == nil && (
+              label.contains(cleanTitle) ||
+              (cleanTitle.contains(label) && label.count >= 10) ||
+              (prefix.count >= 8 && label.contains(prefix))
+            ) {
+              prefixTitleHit = LinkMatch(element: elem, url: urlStr, matchKind: "title_prefix")
+            }
+          }
+        }
+        // Do not descend into AXLink children (keeps scan super fast & avoids Archive buttons)
+        continue
+      }
+
+      if let children = axChildren(of: elem) {
+        for c in children.reversed() {
+          stack.append((c, depth + 1))
+        }
+      }
     }
-    var parentRef: CFTypeRef?
-    if AXUIElementCopyAttributeValue(elem, kAXParentAttribute as CFString, &parentRef) == .success,
-       let p = parentRef {
-      let parent = p as! AXUIElement
-      _ = AXUIElementPerformAction(parent, "AXScrollToVisible" as CFString)
-      return AXUIElementPerformAction(parent, kAXPressAction as CFString) == .success
-    }
-    return false
+
+    return exactTitleHit ?? prefixTitleHit
   }
 
-  private static func axRole(of elem: AXUIElement) -> String {
+  private static func findTitlebarButton(
+    in win: AXUIElement,
+    winOrigin: CGPoint,
+    matchingDesc targetDesc: String
+  ) -> AXUIElement? {
+    var stack: [(AXUIElement, Int)] = [(win, 0)]
+    var visited = 0
+    while !stack.isEmpty && visited < 700 {
+      let (elem, depth) = stack.removeLast()
+      visited += 1
+      if depth > 22 { continue }
+
+      if let frame = axFrame(of: elem) {
+        if frame.minY - winOrigin.y > 55 || frame.minX - winOrigin.x > 290 { continue }
+      }
+
+      if (axString(elem, kAXRoleAttribute as CFString) ?? "") == kAXButtonRole as String {
+        let desc = axString(elem, kAXDescriptionAttribute as CFString) ?? ""
+        if desc == targetDesc {
+          return elem
+        }
+      }
+
+      if let children = axChildren(of: elem) {
+        for c in children.reversed() {
+          stack.append((c, depth + 1))
+        }
+      }
+    }
+    return nil
+  }
+
+  private static func extractConversationId(from urlString: String) -> String? {
+    guard let markerRange = urlString.range(of: "/c/") else { return nil }
+    let tail = urlString[markerRange.upperBound...]
+    let stopChars = CharacterSet(charactersIn: "/?#&")
+    let idPart = tail.prefix { ch in
+      !String(ch).unicodeScalars.contains { stopChars.contains($0) }
+    }
+    return idPart.isEmpty ? nil : String(idPart)
+  }
+
+  // MARK: - AX Helpers
+
+  private static func axString(_ elem: AXUIElement, _ attr: CFString) -> String? {
     var ref: CFTypeRef?
-    return (AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &ref) == .success)
-      ? (ref as? String ?? "")
-      : ""
+    guard AXUIElementCopyAttributeValue(elem, attr, &ref) == .success else { return nil }
+    return ref as? String
   }
 
-  private static func candidateStrings(of elem: AXUIElement) -> [String] {
-    let attrs: [CFString] = [
-      kAXDescriptionAttribute as CFString,
-      kAXTitleAttribute as CFString,
-      kAXValueAttribute as CFString,
-    ]
-    var out: [String] = []
-    for a in attrs {
-      var ref: CFTypeRef?
-      if AXUIElementCopyAttributeValue(elem, a, &ref) == .success,
-         let s = ref as? String, !s.isEmpty {
-        out.append(s)
-      }
-    }
-    return out
+  private static func axURLString(of elem: AXUIElement) -> String? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, kAXURLAttribute as CFString, &ref) == .success else { return nil }
+    if let url = ref as? URL { return url.absoluteString }
+    if let str = ref as? String { return str }
+    return nil
+  }
+
+  private static func axChildren(of elem: AXUIElement) -> [AXUIElement]? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &ref) == .success else { return nil }
+    return ref as? [AXUIElement]
+  }
+
+  private static func axParent(of elem: AXUIElement) -> AXUIElement? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, kAXParentAttribute as CFString, &ref) == .success,
+          let obj = ref else { return nil }
+    return (obj as! AXUIElement)
   }
 
   private static func axFrame(of element: AXUIElement) -> CGRect? {

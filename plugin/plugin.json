@@ -1,8 +1,8 @@
 {
   "name": "agy-status-mark",
   "displayName": "Status Mark HUD",
-  "version": "1.0.0",
-  "description": "窗口左上角 React Bits Status-Mark 动态圆环指示器：通过官方 ConversationService 实时追踪跨项目运行中主对话，完成打钩停留、悬停查看项目与耗时、点击一键切换会话。",
+  "version": "1.1.0",
+  "description": "窗口左外侧 Google 七彩色 Status-Mark 动态圆环指示器：纯透明底无黑框，通过官方 ConversationService 实时追踪跨项目运行中主对话，支持按 conversationId 精准点击跳转、悬停查看项目与耗时。",
   "author": {
     "name": "Hubery"
   },
